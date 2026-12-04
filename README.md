@@ -1,111 +1,100 @@
 # Undervisited Radar — Rank the Next Roblox Breakout
 
-Entry for the make.fun bounty
-`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`.
-
-`main.py` reads one snapshot of Roblox game records and writes a ranked
-shortlist (at most 10) of the eligible games (under 25,000 total visits)
-most likely to pass 100,000 visits within the following 30 days.
-
-## How to run
-
-```sh
-python3 main.py <input.in> <output.out>
-```
-
-With one argument the output path is derived from the input path; with no
-arguments it reads the single `*.in` file under `/input` and writes
-`/output/<id>.out`; as a last resort it reads stdin and writes stdout.
-
-Python 3 standard library only — no third-party packages, no network,
-no randomness, fully deterministic (two runs write identical bytes).
-Typical runtime is ~0.07 s per snapshot, far inside the 2 s cap.
+Entry for the make.fun bounty *Undervisited Radar: Rank the Next Roblox
+Breakout*. `main.py` reads one snapshot of Roblox game records from
+`/input/<id>.in` and writes `{"ranked": [...]}` to `/output/<id>.out`:
+the games under 25,000 total visits it expects to pass 100,000 visits
+within the next 30 days, likeliest first (at most 10, possibly none).
+Python 3 standard library only, deterministic, no network, ~0.02 s per
+snapshot against a 2 s cap.
 
 ## Approach
 
-Three signals are fused into one ranking:
+Each eligible game (visits < 25,000) is scored by a fusion of three
+within-snapshot signals:
 
-1. **Ridge regression on log 30-day gain.** Fitted offline on the kit's
-   12 public practice snapshots (`train/fit.py`, λ = 10, 2,325 eligible
-   games). Features are computed from the 14 daily visit counts:
-   recent daily level relative to the daily rate a breakout still
-   needs, sustained log-growth of daily visits, favourites share,
-   average session length, game age, total visits, and a spike ratio.
-   The ridge prediction is turned into a *margin*: predicted log gain
-   minus log(visits still needed). Only picks whose margin clears a
-   threshold are listed.
-2. **Composite z-score ranker.** Within the snapshot, z-scores of
-   sustained growth, recent level, favourites share, session length,
-   momentum and growth consistency, minus penalties for one-day spikes
-   and for game age. This is a relative signal: it finds the strongest
-   growers *in this week*, whatever the week's overall level.
-3. **Physics margin.** If daily visits kept growing at the game's
-   sustained rate for 20 effective days, how much would 30 days add,
-   versus how much the game still needs? This is the exponential-growth
-   extrapolation `last3 * (exp(20·s) − 1) / s`.
+```
+score = z(ridge margin) + 0.5 * composite + 1.0 * z(physics margin)
+```
 
-The three are fused as `z(ridge margin) + 0.5 · composite
-+ 1.0 · z(physics margin)`.
+- **Ridge margin.** A ridge regression (train/fit.py, λ = 5) fitted on
+  the 12 practice snapshots predicts a game's 30-day gain from 19
+  features: recent level vs the required daily rate (`req_gap`),
+  sustained log-growth (`slope`, `slope_recent`, both least-squares
+  slopes of log1p daily visits shrunk by n/(n+5) and computed only over
+  post-release days), favourites share, session length, age, spike
+  ratio, momentum, consistency, three projection margins, lifetime pace,
+  recent share of lifetime visits, acceleration, and a slope×favourites
+  interaction. The margin is the predicted gain minus the visits still
+  needed to reach 100,000. The fitted target is sqrt(gain): in
+  leave-one-case-out validation a log target compressed exactly the
+  differences that matter (a 40k near miss vs a 120k breakout) and
+  scored clearly worse (LOO mean 0.56 vs 0.62).
+- **Physics margin.** The last-3-days level compounded at the sustained
+  growth rate s for 20 days, `last3 * (exp(20 s) - 1) / s`, against the
+  visits still needed (log1p difference).
+- **Composite.** The mean z-score of slope, level, growth span,
+  favourites share, session length, momentum and consistency, minus
+  half the spike z-score.
 
-Two details mattered most in validation:
+Three calibrated policies sit around the fusion:
 
-- **Slope shrinkage.** A growth slope measured over 2–3 days (a game
-  released yesterday) is mostly day-to-day noise. Slopes are computed
-  only over days after release and shrunk by `n / (n + 5)`; without
-  this, brand-new games with one lucky jump dominate the list and
-  almost never break out.
-- **The no-breakout guard.** The week type is not in the snapshot, but
-  it shows in platform drift: total daily visits in the last 3 days
-  versus the first 3 days, across all games and across established
-  games (≥ 25,000 visits). On the practice data, no-breakout weeks sit
-  at drift ≤ 1.05 / ≤ 0.88 while every breakout week is ≥ 1.14 /
-  ≥ 0.98. When drift is below the guard thresholds the program outputs
-  the empty list — the only answer that scores on such a week.
-- **Adaptive list length.** The score's denominator grows with the
-  number of picks, so listing 10 names on a quiet week (2–3 breakouts)
-  caps the score below the passing bar even if every pick is right.
-  The cap follows the drift: at most 3 picks on quiet-looking weeks,
-  6 on normal weeks, 10 on viral weeks.
+- **Platform-drift guard.** If the last-3-days vs first-3-days total
+  daily visits over games with a full 14-day window falls below 0.98,
+  the week is a no-breakout kind of week and the answer is the empty
+  list. (Practice: the three no-breakout weeks sit at 0.877–0.933, the
+  nine breakout weeks at 1.027–1.799.)
+- **Drift-adaptive cap.** The pick cap follows the *established* games'
+  drift (25,000+ visits — the week's-kind signal the rules name, and
+  unpolluted by small games exploding): 4 picks below 1.00, 7 below
+  1.20, else 10. Only games with a positive fused score are listed.
+- **Age filter.** Games released more than 60 days ago are never
+  picked: across all 12 practice snapshots, 0 of 868 such eligible
+  games broke out, against 68 of 1,457 younger ones (the oldest
+  practice breakout was 59 days old).
 
-## Validation (official scoring formula, `train/validate.py`)
+Snapshots with fewer than 5 eligible games (the brief's own example)
+skip the z-scores and are judged on the absolute physics margin alone.
 
-Leave-one-case-out over the 12 practice snapshots (ridge refit on the
-other 11 cases each fold, same policy otherwise):
+## Validation
 
-| case | type | score | pass @ 0.4 |
-|------|------|-------|------------|
-| p01 | quiet | 0.235 | — |
-| p02 | quiet | 0.235 | — |
-| p03 | quiet | 0.765 | ✓ |
-| p04 | normal | 0.454 | ✓ |
-| p05 | normal | 0.293 | — |
-| p06 | normal | 0.527 | ✓ |
-| p07 | viral | 0.646 | ✓ |
-| p08 | viral | 0.867 | ✓ |
-| p09 | viral | 0.826 | ✓ |
-| p10 | none | 1.000 | ✓ |
-| p11 | none | 1.000 | ✓ |
-| p12 | none | 1.000 | ✓ |
+Kit checker (`examples/reference/checker/pack/main.ts`), shipped
+weights, bar 0.4 (ex1 bar 1.0): **10/13 public examples pass,
+76/100 dev points.** Leave-one-case-out (ridge refit on the other 11
+snapshots each time, train/validate.py): **mean 0.618, 9/12 pass** —
+close to the full-fit numbers, so the fit is not propped up by
+memorising the practice weeks.
 
-**LOO mean score 0.654, 9/12 pass at the 0.4 bar.** End-to-end runs of
-the shipped `main.py` pass 10/13 public examples (including ex1 at
-1.000 with exactly `{"ranked": ["g114"]}`) and all three no-breakout
-weeks at 1.000. Worst measured runtime: 0.07 s per case.
+| case | kind | breakouts | checker | LOO |
+|------|------|-----------|---------|-----|
+| ex1 | brief's example | 1 | 1.000 | – |
+| p01 | quiet | 2 | 0.246 | 0.246 |
+| p02 | quiet | 2 | 0.280 | 0.280 |
+| p03 | quiet | 3 | 0.637 | 0.637 |
+| p04 | normal | 5 | 0.491 | 0.504 |
+| p05 | quiet | 4 | 0.412 | 0.412 |
+| p06 | normal | 7 | 0.225 | 0.235 |
+| p07 | viral | 15 | 0.625 | 0.625 |
+| p08 | viral | 14 | 0.860 | 0.852 |
+| p09 | viral | 16 | 0.572 | 0.621 |
+| p10 | none | 0 | 1.000 | 1.000 |
+| p11 | none | 0 | 1.000 | 1.000 |
+| p12 | none | 0 | 1.000 | 1.000 |
 
-The three failures are quiet/normal weeks where one breakout each is a
-game that is flat at the snapshot and only starts rising inside the
-30 days after it — the kit's own rules say nothing in the snapshot
-shows that, so those picks are not recoverable by any snapshot-only
-program.
+The three misses are honest ones: each contains breakouts that were
+flat at the snapshot and only started rising inside the following 30
+days (the rules note such games exist and nothing in the snapshot
+shows them), plus spike-shaped false positives that faded.
 
 ## Files
 
-- `main.py` — the entry (stdlib only). Also holds the ridge solver used
-  by training, so training and runtime share the exact feature code.
-- `weights.json` — fitted ridge coefficients (intercept, per-feature
-  weights, means and standard deviations), plus the policy constants.
-- `train/fit.py` — fits `weights.json` from the kit's practice data
-  (`--kit` points at the unpacked kit; the kit is only needed at
-  training time).
-- `train/validate.py` — end-to-end runs plus leave-one-case-out scoring.
-- `LICENSE` — MIT.
+- `main.py` — the entry.
+- `weights.json` — fitted ridge weights (written by train/fit.py).
+- `train/fit.py` — refits the ridge from the kit's practice snapshots:
+  `python3 train/fit.py [examples_dir] [lambda]`.
+- `train/validate.py` — leave-one-case-out validation:
+  `python3 train/validate.py [examples_dir] [lambda]`.
+
+## License
+
+MIT — see LICENSE.
